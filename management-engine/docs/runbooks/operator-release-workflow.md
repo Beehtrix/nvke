@@ -170,6 +170,28 @@ release can be marked `spec.lifecycle.deprecated: true` to signal that existing
 consumers should migrate. Keep its channel reference while those consumers still
 need it; deprecation and deletion are separate operations.
 
+### Deprecation and support status
+
+A cluster keeps running its current release when that release is deprecated. A
+deprecated release is never selected for a new or changed selection. The cluster
+reports each case on its conditions:
+
+| Case | Condition | Status | Reason | Blocks the selection? |
+| --- | --- | --- | --- | --- |
+| The running release (`status.currentRelease`) is deprecated | `ReleaseSupported` | `True` | `ReleaseDeprecated` | No. The cluster keeps running the release, and `Ready` is unaffected. |
+| The running release is past `supportedUntil`, deprecated or not | `ReleaseSupported` | `False` | `SupportExpired` | No. |
+| The selected channel version resolves only to deprecated releases | `ClusterReconciled`, which `Synced` and `Ready` summarize | `False` | `ReleaseDeprecated` | Yes. No change is sent to the NVKE controller, and `status.currentRelease` keeps the running release. |
+
+The blocking message names the channel, the version, the first deprecated
+release in preference order and the release still running. The same case
+applies when a channel edit removes a cluster's running release and leaves only
+deprecated alternatives.
+
+A cluster clears these reasons on its next reconcile after the user selects a
+supported version or the release is no longer deprecated. The management engine
+does not watch releases, so after you remove a deprecation a blocked cluster
+can take up to about 16 minutes to retry.
+
 ## Change a cluster's release selection
 
 Use this when moving an individual cluster to another channel or version selection.
@@ -258,6 +280,7 @@ Record the intended selection, resolved release and backend cluster ID
 | API unavailable or HTTP 401/403 | Check the endpoint and caller credentials/permissions. Involve the service administrator if the API remains unavailable. |
 | HTTP 412 on update | Fetch the resource again, review changes and rebuild the request with its new ETag. |
 | Release not selected | Check the channel/version selection, minimum upgrade age and release lifecycle fields. Correct those inputs before retrying. |
+| Reason `ReleaseDeprecated` | See [deprecation and support status](#deprecation-and-support-status). On `ClusterReconciled`, select a supported version; on `ReleaseSupported`, plan a migration. |
 | Nodes fail to initialize or become Ready | Ask the administrator or backend owner to inspect bootstrap and agent logs, networking, workload identity and image/CNI compatibility. |
 | `ClusterReconciled=False` or `NodePoolsReconciled=False` | Check referenced catalog resources through the APIs. For infrastructure-template or service configuration errors, involve the administrator. |
 | `NVKEControllerUpdateFailed=True`, stalled replacement or nodes not Ready | Capture the API status and involve the backend/provider owner before making another version change. Request node-level checks if needed. |

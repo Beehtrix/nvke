@@ -34,4 +34,8 @@ const (
 	ReleaseSupportedCondition = "ReleaseSupported"
 	ReleaseSupportedReason    = "ReleaseSupported"
 	SupportExpiredReason      = "SupportExpired"
+	// ReleaseDeprecatedReason on ClusterReconciled means a new release selection was refused
+	// because it resolves only to deprecated releases. On ReleaseSupported it reports that the
+	// running release is deprecated without blocking reconciliation.
+	ReleaseDeprecatedReason = "ReleaseDeprecated"
 )

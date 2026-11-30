@@ -196,10 +196,14 @@ func (r *NVKEClusterReconciler) reconcileCluster(ctx context.Context, cluster *i
 		variables, err = r.resolveReleaseTemplateVariables(ctx, release)
 	}
 	if err != nil {
+		reason := internalv1.ReconcileFailedReason
+		if deprecatedErr := (*releaseDeprecatedError)(nil); errors.As(err, &deprecatedErr) {
+			reason = internalv1.ReleaseDeprecatedReason
+		}
 		conditions.Set(cluster, metav1.Condition{
 			Type:    internalv1.ClusterReconciledCondition,
 			Status:  metav1.ConditionFalse,
-			Reason:  internalv1.ReconcileFailedReason,
+			Reason:  reason,
 			Message: err.Error(),
 		})
 		return ctrl.Result{}, err
@@ -430,7 +434,9 @@ func (r *NVKEClusterReconciler) resolveClusterRelease(ctx context.Context, clust
 		return strings.Compare(a, b)
 	})
 
-	// Resolve the latest eligible release from the sorted list of k8s versions
+	// Resolve the latest eligible release from the sorted list of k8s versions.
+	// The running release is kept before lifecycle filtering, so deprecating it only reports.
+	var firstDeprecated string
 	for _, channelVersion := range channelVersions {
 		for _, candidate := range channel.Spec.Releases[channelVersion] {
 			var release internalv1.ClusterRelease
@@ -446,6 +452,9 @@ func (r *NVKEClusterReconciler) resolveClusterRelease(ctx context.Context, clust
 				}
 			}
 			if release.Spec.Lifecycle.Deprecated {
+				if firstDeprecated == "" {
+					firstDeprecated = release.Name
+				}
 				continue
 			}
 			if release.Spec.Lifecycle.Hidden {
@@ -454,7 +463,35 @@ func (r *NVKEClusterReconciler) resolveClusterRelease(ctx context.Context, clust
 			return &release, nil
 		}
 	}
+	if firstDeprecated != "" {
+		return nil, &releaseDeprecatedError{
+			Channel: channel.Name, Version: selection.Version, Release: firstDeprecated, Current: cluster.Status.CurrentRelease,
+		}
+	}
 	return nil, fmt.Errorf("channel %q has no valid releases for version %q", channel.Name, selection.Version)
+}
+
+// releaseDeprecatedError refuses a selection that resolves only to deprecated releases.
+// Release is the first deprecated alternative in preference order.
+type releaseDeprecatedError struct {
+	Channel string
+	Version string
+	Release string
+	Current *internalv1.ReleaseReference
+}
+
+func (e *releaseDeprecatedError) Error() string {
+	var message strings.Builder
+	fmt.Fprintf(&message, "channel %q", e.Channel)
+	if e.Version != "" {
+		fmt.Fprintf(&message, " version %q", e.Version)
+	}
+	fmt.Fprintf(&message, " resolves only to deprecated ClusterRelease %q", e.Release)
+	if e.Current != nil {
+		fmt.Fprintf(&message, "; the control plane is still running ClusterRelease %q", e.Current.Name)
+	}
+	message.WriteString("; select a supported version")
+	return message.String()
 }
 
 func setReleaseSupportedCondition(cluster *internalv1.NVKECluster, release *internalv1.ClusterRelease, now time.Time) {
@@ -465,14 +502,32 @@ func setReleaseSupportedCondition(cluster *internalv1.NVKECluster, release *inte
 		Message: fmt.Sprintf("Selected ClusterRelease %q is supported", release.Name),
 	}
 	deadline := release.Spec.Lifecycle.SupportedUntil
-	if deadline != nil && !now.Before(deadline.Time) {
+	switch {
+	case deadline != nil && !now.Before(deadline.Time):
 		condition.Status = metav1.ConditionFalse
 		condition.Reason = internalv1.SupportExpiredReason
 		condition.Message = fmt.Sprintf("Selected ClusterRelease %q support expired at %s; select a supported release", release.Name, deadline.UTC().Format(time.RFC3339))
-	} else if deadline != nil {
+	case release.Spec.Lifecycle.Deprecated:
+		condition.Reason = internalv1.ReleaseDeprecatedReason
+		condition.Message = deprecatedReleaseMessage(cluster.Spec.Release.Channel, release.Name, deadline)
+	case deadline != nil:
 		condition.Message = fmt.Sprintf("Selected ClusterRelease %q is supported until %s", release.Name, deadline.UTC().Format(time.RFC3339))
 	}
 	conditions.Set(cluster, condition)
+}
+
+func deprecatedReleaseMessage(selection internalv1.ReleaseChannelReference, release string, deadline *metav1.Time) string {
+	var message strings.Builder
+	fmt.Fprintf(&message, "Selected ClusterRelease %q in channel %q", release, selection.Name)
+	if selection.Version != "" {
+		fmt.Fprintf(&message, " version %q", selection.Version)
+	}
+	message.WriteString(" is deprecated")
+	if deadline != nil {
+		fmt.Fprintf(&message, " and supported until %s", deadline.UTC().Format(time.RFC3339))
+	}
+	message.WriteString("; select a supported release")
+	return message.String()
 }
 
 func clusterReleaseKubernetesVersion(release *internalv1.ClusterRelease) (*version.Version, error) {
