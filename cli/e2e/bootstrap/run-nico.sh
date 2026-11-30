@@ -46,6 +46,11 @@
 # documented release-first teardown releases every instance. That teardown
 # destroys the site, so it runs last.
 #
+# With NVKECTL_E2E_SELF_ADOPT=1 the run takes another path after stage 6, in
+# place of stages 7 and 8: the site is handed to its operator, who deletes the
+# bootstrap cluster, installs the NVKE stack on the site and has that controller
+# adopt the cluster it runs on (TestE2E_SelfAdopt). The EXIT trap tears it down.
+#
 # Everything created is registered for teardown as it is created, and the EXIT
 # trap runs those registrations in reverse, whatever the exit.
 
@@ -68,6 +73,7 @@ BOOTSTRAP_CONTROL_PLANE="${BOOTSTRAP_KIND_CLUSTER}-control-plane"
 # How many control-plane nodes CAPNICo is asked for. Odd, like the hosts list it
 # stands in for.
 NODE_COUNT="${NVKECTL_E2E_NICO_NODES:-1}"
+SELF_ADOPT="${NVKECTL_E2E_SELF_ADOPT:-0}"
 NODE_NETWORK="${NVKECTL_E2E_NICO_NETWORK:-nvkectl-e2e-nico-nodes}"
 NODE_SUBNET="${NVKECTL_E2E_NICO_SUBNET:-172.28.0.0/24}"
 
@@ -241,7 +247,7 @@ wait_until() {
 
 # gcc: nico-sim stores its state in SQLite through cgo. Go builds without cgo,
 # silently, when it finds no C compiler, and the binary then fails at startup.
-for tool in nerdctl kind kubectl helm clusterctl go gcc make iptables ip ss; do
+for tool in nerdctl kind kubectl helm clusterctl go gcc make iptables ip ss jq; do
   command -v "${tool}" >/dev/null 2>&1 || fail "${tool} is required"
 done
 [ -x "${NVKECTL}" ] || fail "${NVKECTL} is not built (run make -C cli build)"
@@ -812,6 +818,85 @@ for leak_file in "${BOOTSTRAP_LOG}" "${pod_logs}"; do
   done
 done
 log "PASS: neither the NICo token nor the node password is in what nvkectl, the controller or CAPNICo logged"
+
+# ── Stage 7 (self-adopt): the site's own controller adopts the site ────────
+#
+# What an operator does to adopt a site: retire the bootstrap cluster, install
+# the NVKE stack on the site the documented way (clusterctl init, then
+# deploy/nvke-deploy-local.sh with the stack config stage 3b checked), then
+# adopt. TestE2E_SelfAdopt does the adoption and the checks. The site's nodes
+# pull the stack's images themselves, and nico-sim's nodes have no registry the
+# locally built ones are in, so each node, including every worker the site
+# creates later, gets them imported as soon as its containerd answers. The
+# tags name no registry, and the chart pulls only when the image is missing.
+
+if [ "${SELF_ADOPT}" = 1 ]; then
+  teardown_bootstrap_cluster
+  # The shared teardown tolerates a failed delete. Here a surviving bootstrap
+  # controller would manage the site alongside the one under test.
+  if KIND_EXPERIMENTAL_PROVIDER=nerdctl kind get clusters 2>/dev/null | grep -qx "${BOOTSTRAP_KIND_CLUSTER}"; then
+    fail "the bootstrap kind cluster ${BOOTSTRAP_KIND_CLUSTER} is still there after teardown"
+  fi
+  site_images_archive="${SIM_STATE_DIR}/site-images.tar"
+  nerdctl save --output "${site_images_archive}" "${NVKECTL_NVKE_CONTROLLER_IMAGE}" "${NVKECTL_NVKE_CONTROLLER_PROFILES_IMAGE}" ||
+    fail "could not save the controller and profiles images"
+  # nerdctl cp, not exec -i: exec truncates a large stdin.
+  import_site_images() {
+    local node imported=" "
+    while true; do
+      for node in $(nerdctl ps -q --filter "label=${SIM_LABEL}"); do
+        [[ "${imported}" == *" ${node} "* ]] && continue
+        nerdctl exec "${node}" ctr -n k8s.io version >/dev/null 2>&1 || continue
+        if nerdctl cp "${site_images_archive}" "${node}:/site-images.tar" &&
+          nerdctl exec "${node}" ctr -n k8s.io images import /site-images.tar >/dev/null; then
+          imported+="${node} "
+          log "imported the controller and profiles images into site node ${node}"
+        fi
+      done
+      sleep 5
+    done
+  }
+  import_site_images &
+  import_pid=$!
+  defer kill "${import_pid}"
+
+  log "installing Cluster API on the site"
+  capi_version="$(make -C "${REPO_ROOT}" --no-print-directory print-CAPI_VERSION)"
+  [ -n "${capi_version}" ] || fail "make print-CAPI_VERSION returned nothing"
+  clusterctl init --kubeconfig "${TENANT_KUBECONFIG}" --core "cluster-api:${capi_version}" \
+    --bootstrap "kubeadm:${capi_version}" --control-plane "kubeadm:${capi_version}" --wait-providers ||
+    fail "clusterctl init on the site failed"
+
+  log "installing the NVKE stack on the site with deploy/nvke-deploy-local.sh"
+  SITE_STACK_CONFIG="${SIM_STATE_DIR}/site-stack-config.json"
+  jq --arg controller "${NVKECTL_NVKE_CONTROLLER_IMAGE}" --arg profiles "${NVKECTL_NVKE_CONTROLLER_PROFILES_IMAGE}" \
+    '.images = {controller: $controller, profiles: $profiles}' "${STACK_CONFIG_FILE}" >"${SITE_STACK_CONFIG}" ||
+    fail "could not write the site's stack config"
+  env "${stack_env[@]}" NVKECTL="${NVKECTL}" NVKE_SITESPEC="${RENDERED_SITESPEC}" NVKE_STACK_CONFIG="${SITE_STACK_CONFIG}" \
+    NVKE_KUBECONFIG="${TENANT_KUBECONFIG}" bash "${REPO_ROOT}/deploy/nvke-deploy-local.sh" install ||
+    fail "deploy/nvke-deploy-local.sh install failed on the site"
+  # As on the local site: the NetworkPolicy admitting this host to the API,
+  # and the releases the worker pool resolves its machine image from.
+  sed -e "s|REPLACE_HOST_CIDR|${NODE_SUBNET}|" -e "s|REPLACE_TENANT_CIDR|${NODE_SUBNET}|" \
+    "${REPO_ROOT}/deploy/examples/local-site/nvke-api-clients.yaml" |
+    kubectl --kubeconfig "${TENANT_KUBECONFIG}" apply -f - || fail "could not admit the host to the site's API"
+  kubectl --kubeconfig "${TENANT_KUBECONFIG}" apply -f "${RELEASES_DIR}" ||
+    fail "could not apply the ${OS_PROFILE} releases to the site"
+  log "PASS: the NVKE stack is installed on the site"
+
+  log "running TestE2E_SelfAdopt against the site"
+  self_adopt_log="${SIM_STATE_DIR}/self-adopt-go-test.log"
+  status=0
+  NVKECTL_E2E_SELF_ADOPT_KUBECONFIG="${TENANT_KUBECONFIG}" NVKECTL_E2E_SITESPEC="${RENDERED_SITESPEC}" \
+    NVKECTL_E2E_SELF_ADOPT_API="http://${CONTROL_PLANE_VIP}:${CWE_PORT}/api" \
+    "${GO}" test -C "${CLI_DIR}" -tags e2e_bootstrap -timeout 120m -count=1 -v \
+    ./e2e/bootstrap/bootstraptest/ -run '^TestE2E_SelfAdopt$' 2>&1 | tee "${self_adopt_log}" || status=$?
+  [ "${status}" -eq 0 ] || fail "TestE2E_SelfAdopt failed"
+  # A skip exits 0 too.
+  grep -q -- "--- PASS: TestE2E_SelfAdopt" "${self_adopt_log}" || fail "TestE2E_SelfAdopt did not run"
+  log "PASS: the site's own controller adopted the site and managed a worker pool on it"
+  exit 0
+fi
 
 # ── Stage 7: a second bootstrap is refused while the first site answers ────
 #
