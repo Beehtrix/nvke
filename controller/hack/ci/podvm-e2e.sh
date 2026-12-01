@@ -818,7 +818,8 @@ collect_diagnostics() {
       -o jsonpath='{range .items[*]}{.metadata.namespace} {.metadata.name}{"\n"}{end}' 2>/dev/null)
     capture host-events.txt "${host[@]}" get events -A --sort-by=.lastTimestamp
     capture host-volumes.txt "${host[@]}" get pv,pvc -A -o wide
-    capture helm-list.txt helm --kube-context "kind-${KIND_CLUSTER_NAME}" list --all-namespaces --all
+    # Helm 4 lists the releases in each state, and it has no flag --all.
+    capture helm-list.txt helm --kube-context "kind-${KIND_CLUSTER_NAME}" list --all-namespaces
     capture nvke-controller.log "${host[@]}" -n nvke-controller logs deployment/nvke-controller --all-containers --timestamps --tail=-1
     capture podvm-provider.log "${host[@]}" -n podvm-system logs deployment/podvm-controller-manager --all-containers --timestamps --tail=-1
     capture capnico-controller.log "${host[@]}" -n capnico-system logs deployment/controller-manager --all-containers --timestamps --tail=-1
