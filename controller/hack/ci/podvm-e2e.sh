@@ -19,8 +19,10 @@
 #
 # Usage:
 #   podvm-e2e.sh            the whole run, then the tear down of what the run made
-#   podvm-e2e.sh teardown   only the tear down, for a run that was killed. It removes
-#                           the kind cluster of that name, whoever made it, as down.sh does
+#   podvm-e2e.sh teardown   only the tear down, for a run that was killed. It ends what
+#                           is left of that run, removes the kind cluster of that name,
+#                           whoever made it, as down.sh does, and redacts and marks the
+#                           diagnostics again
 #   podvm-e2e.sh guest-key  print one word that names the two guest files that this tree
 #                           builds, and do nothing else. A caller that keeps the files of a
 #                           run for PODVM_E2E_KATA_GUEST_DIR of a later run keeps them by it
@@ -86,7 +88,12 @@ MODE="${1:-run}"
 RUN_ID="${NKE_E2E_RUN_ID:-${GITHUB_RUN_ID:-local-$$}}"
 RUN_ID="${RUN_ID//[^a-zA-Z0-9_.-]/-}"
 STATE_DIR="${NKE_E2E_STATE_DIR:-${CONTROLLER_ROOT}/.local/podvm-e2e/${RUN_ID}}"
+# The mark of a state directory that the workflow may upload. finish and the
+# tear down alone set it last, for a tree that nothing changes any more.
 DIAGNOSTICS_MARKER="${STATE_DIR}/SAFE_TO_UPLOAD"
+# The stamp of a run that collected its diagnostics. A tear down alone then
+# does not collect a second time, from a cluster that is half gone.
+DIAGNOSTICS_COLLECTED="${STATE_DIR}/diagnostics-collected"
 # Everything that is not a diagnostic: the Kata trees, the guest files, the
 # files of the volumes and the bundles. redact_diagnostics rewrites each file
 # of the state directory, so none of these may be there.
@@ -209,6 +216,9 @@ E2E_BIN="${WORK_DIR}/nvke-e2e.test"
 E2E_CONFIG="${WORK_DIR}/e2e-config.json"
 # The log, the reports and the artifacts of the specs, in the diagnostics.
 SUITE_DIR="${STATE_DIR}/suite"
+# The name of this file, by which stop_run_processes knows another shell of
+# this script. Not $0: a test reads this file into its own shell.
+SCRIPT_NAME="${BASH_SOURCE[0]##*/}"
 # The logs of the commands that pull an image or download what a build or an
 # install needs. run_logged runs such a command again after a fetch fault. The
 # image builds of the lane and what feeds them make an image or a file from
@@ -237,7 +247,13 @@ SUITE_PID_FILE="${PRIVATE_DIR}/suite.pid"
 SUITE_CACHE_DIR="${PRIVATE_DIR}/nvkectl-suite"
 SIM_PID_FILE="${PODVM_KIND_STATE_DIR}/nico-sim/nico-sim.pid"
 PORT_FORWARD_PID_FILE="${PRIVATE_DIR}/port-forward.pid"
+# The log of the port forward to the API. It is in the work directory: a run
+# that keeps its host cluster keeps the port forward, and no process may
+# write into a state directory that has the mark. The diagnostics take a copy.
+PORT_FORWARD_LOG="${WORK_DIR}/port-forward.log"
 STATE_MONITOR_PID_FILE="${PRIVATE_DIR}/state-monitor.pid"
+# The script of a run, for a tear down alone that finds it still there.
+RUN_PID_FILE="${PRIVATE_DIR}/run.pid"
 # The names of the pages: the example cluster, its address, the node network
 # and the label that the simulator gives each worker container.
 CLUSTER=podvm-example
@@ -915,6 +931,8 @@ collect_diagnostics() {
     done
     timeout 300 kind export logs --name "${KIND_CLUSTER_NAME}" "${STATE_DIR}/kind-logs" >/dev/null 2>&1
   fi
+  # The log of the port forward, as it is after the last call of the API above.
+  cp -f "${PORT_FORWARD_LOG}" "${STATE_DIR}/port-forward.log" 2>/dev/null
   return 0
 }
 
@@ -935,6 +953,50 @@ stop_port_forward() {
   PORT_FORWARD_PID=""
 }
 
+# The port forward to the API of NVKE, README.md, section 7.
+start_port_forward() {
+  local out="${PORT_FORWARD_LOG}" local_port="${API_PORT}" _
+  : >"${out}"
+  kubectl --context "kind-${KIND_CLUSTER_NAME}" -n nvke-controller port-forward --address 127.0.0.1 \
+    service/nvke-controller "${local_port}:8080" >>"${out}" 2>&1 &
+  PORT_FORWARD_PID=$!
+  echo "${PORT_FORWARD_PID}" >"${PORT_FORWARD_PID_FILE}"
+  for _ in $(seq 1 30); do
+    API_PORT="$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) -> 8080$/\1/p' "${out}" | head -n 1)"
+    [[ -n "${API_PORT}" ]] && break
+    kill -0 "${PORT_FORWARD_PID}" 2>/dev/null || break
+    sleep 1
+  done
+  [[ -n "${API_PORT}" ]] || { tail -n 5 "${out}" >&2; fail "the port forward to service/nvke-controller did not start"; }
+  API="http://localhost:${API_PORT}"
+}
+
+# The port forward, for the diagnostics: the API answers on its address, or
+# the port forward starts again on the same local port, so the address stays.
+# kubectl forwards to one pod of the Service. When a spec restarts the NVKE
+# controller, as the brownfield OIDC specs do, that pod goes: kubectl gives
+# its next caller an empty reply and then ends. No step looks at the port
+# forward while the specs run. A run that had no port forward gets none here,
+# and a port forward that does not start again does not end the run.
+restore_port_forward() {
+  local _
+  [[ -n "${API_PORT}" ]] || return 1
+  # Any answer of the API will do, so no token and no status.
+  curl -s -o /dev/null --max-time 5 "${API}/healthz" && return 0
+  stop_port_forward
+  mkdir -p "${PRIVATE_DIR}"
+  kubectl --context "kind-${KIND_CLUSTER_NAME}" -n nvke-controller port-forward --address 127.0.0.1 \
+    service/nvke-controller "${API_PORT}:8080" >>"${PORT_FORWARD_LOG}" 2>&1 &
+  PORT_FORWARD_PID=$!
+  echo "${PORT_FORWARD_PID}" >"${PORT_FORWARD_PID_FILE}"
+  for _ in $(seq 1 20); do
+    curl -s -o /dev/null --max-time 2 "${API}/healthz" && return 0
+    kill -0 "${PORT_FORWARD_PID}" 2>/dev/null || return 1
+    sleep 1
+  done
+  return 1
+}
+
 # The test binary of the suite, when it still runs: after a script that was
 # killed it goes on against a host cluster that the tear down removes.
 stop_suite() {
@@ -950,6 +1012,8 @@ stop_suite() {
       sleep 1
     done
     kill -KILL "${pid}" 2>/dev/null
+    # It writes its reports until it is gone.
+    wait_gone "${pid}"
   fi
   rm -f "${SUITE_PID_FILE}"
   stop_suite_children
@@ -987,6 +1051,121 @@ stop_suite_children() {
   kill -KILL ${left} 2>/dev/null || true
 }
 
+# process_tree PID...: the processes, and each process that one of them
+# started, on one line.
+process_tree() {
+  local tree="$*" level="$*" next pid
+  while [[ -n "${level// /}" ]]; do
+    next=""
+    for pid in ${level}; do
+      next="${next} $(cat "/proc/${pid}"/task/*/children 2>/dev/null || true)"
+    done
+    tree="${tree} ${next}"
+    level="${next}"
+  done
+  echo "${tree}"
+}
+
+# The processes that a clean up does not end: this shell and each process
+# above it, and the simulator and the port forward to the API with what they
+# started. The tear down ends those two, a run that keeps its host cluster
+# keeps them, and neither writes into the state directory.
+kept_processes() {
+  local pid pid_file keep=""
+  pid="${BASHPID}"
+  while [[ -n "${pid}" && "${pid}" != 0 ]]; do
+    keep="${keep} ${pid}"
+    pid="$(awk '$1 == "PPid:" {print $2}' "/proc/${pid}/status" 2>/dev/null || true)"
+  done
+  for pid_file in "${SIM_PID_FILE}" "${PORT_FORWARD_PID_FILE}"; do
+    [[ ! -s "${pid_file}" ]] || keep="${keep} $(process_tree "$(cat "${pid_file}")")"
+  done
+  echo "${keep}"
+}
+
+# wait_gone PID...: until none of the processes is there, 5 s at most.
+wait_gone() {
+  local _
+  for _ in $(seq 1 50); do
+    kill -0 "$@" 2>/dev/null || return 0
+    sleep 0.1
+  done
+}
+
+# The script of the run, when it still runs beside a tear down alone. It is
+# killed at once, with the shells that it made of itself: its next step, or
+# its own clean up, would run beside this one. The programs that it started
+# stay for stop_suite and stop_run_processes, which let the test binary write
+# its reports.
+stop_run_script() {
+  local pid keep all=""
+  [[ -s "${RUN_PID_FILE}" ]] || return 0
+  pid="$(cat "${RUN_PID_FILE}")"
+  keep="$(kept_processes)"
+  # Only this script: after a run that was killed the number can belong to
+  # another process.
+  [[ " ${keep} " != *" ${pid} "* ]] || return 0
+  grep -qaF "${SCRIPT_NAME}" "/proc/${pid}/cmdline" 2>/dev/null || return 0
+  for pid in $(process_tree "${pid}"); do
+    [[ " ${keep} " != *" ${pid} "* ]] || continue
+    ! grep -qaF "${SCRIPT_NAME}" "/proc/${pid}/cmdline" 2>/dev/null || all="${all} ${pid}"
+  done
+  [[ -n "${all}" ]] || return 0
+  log "ending the script of the run, which still runs: process${all}"
+  # shellcheck disable=SC2086  # one argument for each process
+  kill -KILL ${all} 2>/dev/null || true
+  # shellcheck disable=SC2086
+  wait_gone ${all}
+}
+
+# Each program of this run that still runs, after a script that was killed:
+# up.sh, which goes on and makes the kind cluster after down.sh removed what
+# was there, a build or an install of a step, the pipeline of the suite step.
+# Each of them can write into the state directory. A program that this script
+# started has the state directory of the kind host cluster of the run in its
+# environment, so no process of another run is taken. A shell that the script
+# made of itself has the environment of the script and not that entry:
+# stop_run_script and stop_state_monitor end those, by their pid files.
+stop_run_processes() {
+  local file pid keep found="" all="" ids _
+  keep="$(kept_processes)"
+  # One grep for all processes, as in stop_suite_children.
+  while IFS= read -r file; do
+    pid="${file#/proc/}"
+    found="${found} ${pid%/environ}"
+  done < <(grep -lxzF "PODVM_KIND_STATE_DIR=${PODVM_KIND_STATE_DIR}" /proc/[0-9]*/environ 2>/dev/null || true)
+  # With what they started: a program under sudo has another environment. The
+  # grep above is in the list, and is gone by now.
+  for pid in $(process_tree "${found}"); do
+    [[ " ${keep} ${all} " == *" ${pid} "* ]] || ! kill -0 "${pid}" 2>/dev/null || all="${all} ${pid}"
+  done
+  [[ -n "${all}" ]] || return 0
+  ids="${all# }"
+  log "ending what is left of the run: $(ps -o comm= -p "${ids// /,}" 2>/dev/null | sort | uniq -c | awk '{printf "%s%s %s", sep, $1, $2; sep = ", "}')"
+  # shellcheck disable=SC2086  # one argument for each process
+  kill ${all} 2>/dev/null || true
+  for _ in $(seq 1 10); do
+    # shellcheck disable=SC2086
+    kill -0 ${all} 2>/dev/null || return 0
+    sleep 1
+  done
+  # shellcheck disable=SC2086
+  kill -KILL ${all} 2>/dev/null || true
+  # shellcheck disable=SC2086
+  wait_gone ${all}
+}
+
+# After this, nothing but this script writes into the state directory: the
+# script of the run, when this is a tear down alone beside it, the state
+# monitor, the test binary of the suite with what it started, and each other
+# program of the run are ended, and each of them is gone.
+stop_writers() {
+  stop_run_script
+  stop_state_monitor
+  stop_suite
+  stop_run_processes
+}
+
 # The loop devices of the volumes of this run, each with its file, as
 # loop-devices.sh finds them: by the file itself and not by its path. Two
 # jobs on one runner node can have the same path, and each then sees the
@@ -1008,8 +1187,7 @@ run_loop_devices() {
 # them.
 teardown() {
   local sim_pid="" leftovers=() line devices _
-  stop_state_monitor
-  stop_suite
+  stop_writers
   stop_port_forward
   # kind takes the context of the cluster out of the kubeconfig of the run.
   mkdir -p "${PRIVATE_DIR}"
@@ -1074,20 +1252,25 @@ finish() {
     rc="${STEP_CODES[${failed_step}]:-1}"
   fi
   mkdir -p "${STATE_DIR}"
-  stop_state_monitor
+  # The order of the clean up. The mark says that the workflow may upload the
+  # state directory, so it comes last, for a tree that nothing changes any
+  # more. First each process that can write into the directory ends. Then
+  # the diagnostics of the cluster come, while the cluster is there. Then the
+  # tear down. Then the redaction, with its check of each file.
+  rm -f "${DIAGNOSTICS_MARKER}"
+  stop_writers
   log "collecting diagnostics into ${STATE_DIR}"
   collect_diagnostics
-
-  if redact_diagnostics; then
-    touch "${DIAGNOSTICS_MARKER}"
-  else
-    log "diagnostic redaction failed; refusing to mark the state directory safe to upload" >&2
-    [[ -e "${STATE_DIR}/failure.txt" ]] || echo "the redaction of the diagnostics failed" >"${STATE_DIR}/failure.txt"
-    ((rc == 0)) && rc=1
-  fi
-  # Only what passed the redaction goes to the job log.
-  if ((rc != 0)) && [[ -f "${DIAGNOSTICS_MARKER}" ]]; then
-    print_failure_digest
+  : >"${DIAGNOSTICS_COLLECTED}"
+  # The digest of a failure goes to the job log before the tear down, so that
+  # a job that is killed in its tear down has it. Only what passed the
+  # redaction goes to the job log.
+  if ((rc != 0)); then
+    if redact_diagnostics; then
+      print_failure_digest
+    else
+      log "diagnostic redaction failed; the job log gets no digest of the failure" >&2
+    fi
   fi
 
   if [[ -n "${KEEP}" ]]; then
@@ -1112,6 +1295,14 @@ finish() {
       printf '[podvm-e2e]   %-18s %5s s of %5s s\n' "${name}" "${elapsed}" "${limit}"
     done <"${STATE_DIR}/step-times.tsv"
   fi
+  # The tree is final now: the tear down wrote its last file.
+  if redact_diagnostics; then
+    touch "${DIAGNOSTICS_MARKER}"
+  else
+    log "diagnostic redaction failed; refusing to mark the state directory safe to upload" >&2
+    [[ -e "${STATE_DIR}/failure.txt" ]] || echo "the redaction of the diagnostics failed" >"${STATE_DIR}/failure.txt"
+    ((rc == 0)) && rc=1
+  fi
   if ((rc == 0)); then
     log "PASSED; diagnostics in ${STATE_DIR}"
   else
@@ -1125,25 +1316,45 @@ finish() {
 # ── The tear down alone ─────────────────────────────────────────────────────
 # For a run that was killed before its own tear down, as a job that passed its
 # limit. It keeps what it can of the diagnostics first.
-if [[ "${MODE}" == teardown ]]; then
+# The tear down alone, for a run that was killed or cancelled before its own
+# tear down ended. A mark that is there says nothing: a process of that run
+# can have written into the directory after it. So the order is that of
+# finish, and the mark is set again at the end.
+teardown_alone() {
+  local rc=0
   set +e
   mkdir -p "${STATE_DIR}"
   HOST_CLUSTER_OWNED=true
-  if [[ ! -f "${DIAGNOSTICS_MARKER}" ]]; then
+  rm -f "${DIAGNOSTICS_MARKER}"
+  stop_writers
+  if [[ ! -f "${DIAGNOSTICS_COLLECTED}" ]]; then
     log "no finished run in ${STATE_DIR}: collecting diagnostics before the tear down"
     collect_diagnostics
-    if redact_diagnostics; then
-      touch "${DIAGNOSTICS_MARKER}"
-    else
-      log "diagnostic redaction failed; refusing to mark the state directory safe to upload" >&2
-    fi
+    : >"${DIAGNOSTICS_COLLECTED}"
   fi
   CURRENT_STEP=teardown
-  if teardown; then
-    exit 0
+  if ! teardown; then
+    rc="${STEP_CODES[teardown]}"
+    log "FAILED in step teardown (exit ${rc}): ${TEARDOWN_FAILURE}; diagnostics in ${STATE_DIR}" >&2
   fi
-  log "FAILED in step teardown (exit ${STEP_CODES[teardown]}): ${TEARDOWN_FAILURE}; diagnostics in ${STATE_DIR}" >&2
-  exit "${STEP_CODES[teardown]}"
+  if redact_diagnostics; then
+    touch "${DIAGNOSTICS_MARKER}"
+  else
+    log "diagnostic redaction failed; refusing to mark the state directory safe to upload" >&2
+    ((rc != 0)) || rc=1
+  fi
+  return "${rc}"
+}
+
+# A test reads this file into its own shell for the functions above. Nothing
+# below runs then.
+if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+  return 0
+fi
+
+if [[ "${MODE}" == teardown ]]; then
+  teardown_alone || exit "$?"
+  exit 0
 fi
 [[ "${MODE}" == run || "${MODE}" == guest-key ]] || { echo "usage: $0 [teardown|guest-key]" >&2; exit 1; }
 
@@ -1684,48 +1895,6 @@ step_management_plane() {
 
 # kubectl takes a free local port and says which. A later start, after the
 # port forward ended, takes the same port, because the site of nvkectl has it.
-start_port_forward() {
-  local out="${STATE_DIR}/port-forward.log" local_port="${API_PORT}" _
-  : >"${out}"
-  kubectl --context "kind-${KIND_CLUSTER_NAME}" -n nvke-controller port-forward --address 127.0.0.1 \
-    service/nvke-controller "${local_port}:8080" >>"${out}" 2>&1 &
-  PORT_FORWARD_PID=$!
-  echo "${PORT_FORWARD_PID}" >"${PORT_FORWARD_PID_FILE}"
-  for _ in $(seq 1 30); do
-    API_PORT="$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) -> 8080$/\1/p' "${out}" | head -n 1)"
-    [[ -n "${API_PORT}" ]] && break
-    kill -0 "${PORT_FORWARD_PID}" 2>/dev/null || break
-    sleep 1
-  done
-  [[ -n "${API_PORT}" ]] || { tail -n 5 "${out}" >&2; fail "the port forward to service/nvke-controller did not start"; }
-  API="http://localhost:${API_PORT}"
-}
-
-# The port forward, for the diagnostics: the API answers on its address, or
-# the port forward starts again on the same local port, so the address stays.
-# kubectl forwards to one pod of the Service. When a spec restarts the NVKE
-# controller, as the brownfield OIDC specs do, that pod goes: kubectl gives
-# its next caller an empty reply and then ends. No step looks at the port
-# forward while the specs run. A run that had no port forward gets none here,
-# and a port forward that does not start again does not end the run.
-restore_port_forward() {
-  local _
-  [[ -n "${API_PORT}" ]] || return 1
-  # Any answer of the API will do, so no token and no status.
-  curl -s -o /dev/null --max-time 5 "${API}/healthz" && return 0
-  stop_port_forward
-  mkdir -p "${PRIVATE_DIR}"
-  kubectl --context "kind-${KIND_CLUSTER_NAME}" -n nvke-controller port-forward --address 127.0.0.1 \
-    service/nvke-controller "${API_PORT}:8080" >>"${STATE_DIR}/port-forward.log" 2>&1 &
-  PORT_FORWARD_PID=$!
-  echo "${PORT_FORWARD_PID}" >"${PORT_FORWARD_PID_FILE}"
-  for _ in $(seq 1 20); do
-    curl -s -o /dev/null --max-time 2 "${API}/healthz" && return 0
-    kill -0 "${PORT_FORWARD_PID}" 2>/dev/null || return 1
-    sleep 1
-  done
-  return 1
-}
 
 api_answers() {
   local code
@@ -2159,7 +2328,8 @@ fi
 
 mkdir -p "${STATE_DIR}" "${WORK_DIR}" "${PRIVATE_DIR}"
 chmod 700 "${PRIVATE_DIR}"
-rm -f "${DIAGNOSTICS_MARKER}" "${STATE_DIR}/step-times.tsv" "${STATE_DIR}/failure.txt"
+echo "$$" >"${RUN_PID_FILE}"
+rm -f "${DIAGNOSTICS_MARKER}" "${DIAGNOSTICS_COLLECTED}" "${STATE_DIR}/step-times.tsv" "${STATE_DIR}/failure.txt"
 RUN_DEADLINE=$((SECONDS + RUN_LIMIT_MINUTES * 60))
 log "run ${RUN_ID}, leg ${LEG}: scenarios ${SCENARIOS}, specs $([[ "${SUITE}" == true ]] && echo "'${LABEL_FILTER}'" || echo none)${UPGRADE_VERSION:+, a node image of Kubernetes ${UPGRADE_VERSION}}, limit ${RUN_LIMIT_MINUTES} min, diagnostics in ${STATE_DIR}, work files in ${WORK_DIR}"
 start_state_monitor
