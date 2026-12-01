@@ -39,6 +39,10 @@
 # controller/hack/podvm-kind/kata-guest-source.sh, the kernel options of the
 # node image, the architecture and the build steps of the script. A cache
 # that cannot be read or written costs the 11 minutes and nothing else.
+# A later run finds the files only when it follows closely, because GitHub
+# removes caches of a repository that has more than 10 GB of them, and this
+# repository has more: one leg found the files, and a leg with the same key
+# found none 17 minutes later.
 
 name: PodVM E2E
 
