@@ -232,11 +232,17 @@ FETCHING_LOGS=" guest-kernel-build.log guest-image-build.log kata-deploy-image.l
 # network failed, and not the build. The first three are the rate limit and
 # the missing layer of the Docker Hub mirror, as Docker and BuildKit print
 # them. Then comes the Go proxy, as in build_with_retry of ci/backend-e2e.sh.
-# The last two are a status that says nothing about the file: 429, a 5xx, or
+# The next two are a status that says nothing about the file: 429, a 5xx, or
 # a 6xx such as the 618 that the release downloads of GitHub gave, as curl
 # prints it for the build of the guest image and as helm prints it for a
 # chart. A 404 is an answer and is not in it.
-FETCH_FAULT='429 Too Many Requests|toomanyrequests|httpReadSeeker: failed open|could not fetch content descriptor|TLS handshake timeout|i/o timeout|connection reset by peer|Temporary failure in name resolution|Could not resolve host|50[234] (Bad Gateway|Service Unavailable|Gateway Time-?out)|proxy\.golang\.org.*(stream error|unexpected EOF|connection reset)|The requested URL returned error: (429|5[0-9][0-9]|6[0-9][0-9])|failed to fetch [^ ]+ : (429|5[0-9][0-9]|6[0-9][0-9])'
+#
+# The last one is a download that failed where curl cannot say why. Kata
+# builds its builder image with "docker build -q", which prints of a RUN line
+# that failed only its exit code, and that RUN line downloads three release
+# files. 22 is the exit code of curl for a status of 400 or more, so here a
+# 404 gets the tries too.
+FETCH_FAULT='429 Too Many Requests|toomanyrequests|httpReadSeeker: failed open|could not fetch content descriptor|TLS handshake timeout|i/o timeout|connection reset by peer|Temporary failure in name resolution|Could not resolve host|50[234] (Bad Gateway|Service Unavailable|Gateway Time-?out)|proxy\.golang\.org.*(stream error|unexpected EOF|connection reset)|The requested URL returned error: (429|5[0-9][0-9]|6[0-9][0-9])|failed to fetch [^ ]+ : (429|5[0-9][0-9]|6[0-9][0-9])|did not complete successfully: exit code: 22'
 # The seconds before the second, the third and the fourth try. They grow: the
 # place that serves a file can fail for some minutes, and a try right after
 # the failure can meet the same fault.
@@ -406,11 +412,11 @@ limited() {
 # after the redaction: print_failure_digest reads the name that this leaves.
 #
 # A command that pulls an image or downloads what a build needs runs again
-# after a fetch fault, up to three times, with 20 s and then 40 s between two
-# tries: FETCHING_LOGS has the logs of those commands. The fault must be in
-# the lines that this try wrote. A command that fails for another reason ends
-# the step at its first try, and a command that fails three times ends it with
-# the output of the last try.
+# after a fetch fault, up to three times, with the waits of FETCH_RETRY_WAITS
+# between two tries: FETCHING_LOGS has the logs of those commands. The fault
+# must be in the lines that this try wrote. A command that fails for another
+# reason ends the step at its first try, and a command that fails four times
+# ends it with the output of the last try.
 run_logged() {
   local name="$1" file="${STATE_DIR}/$1" rc try tries=1 from fault pause
   shift
