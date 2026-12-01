@@ -656,8 +656,7 @@ first step.
 The lane `PodVM E2E` (`.github/workflows/podvm-e2e.yml`) runs that target on
 amd64, in legs. A leg is one run of the script on a runner of its own, with
 its own scenarios and its own label filter. The script names both for each
-leg, and `PODVM_E2E_LEG` says which leg a run is: the legs are `scenarios`,
-`pools`, `upgrade`, `controller` and `encryption`. A run with no leg named is
+leg, and `PODVM_E2E_LEG` says which leg a run is. A run with no leg named is
 the leg `scenarios`, which is the run that this section describes. This is the
 run of the leg `pools`:
 
@@ -665,9 +664,24 @@ run of the leg `pools`:
 PODVM_E2E_LEG=pools make test-e2e-podvm-ci
 ```
 
-The lane starts on a pull request that changes this folder, the script or the
-request of the entry `podvm`, on a nightly schedule and by hand, and it is
-advisory: no merge waits for it.
+| Leg | What it runs after sections 1 to 6 |
+|---|---|
+| `scenarios` | Scenarios 1, 2, 3, 8 and 10, and then the entry `podvm` of the suite |
+| `pools` | The entries `podvm node pools` and `podvm multi pod CIDRs`, and the authentication specs of the NVKE API |
+| `upgrade` | The entry `podvm k8s upgrade`. The leg builds the node image of Kubernetes 1.37.0 and loads it into the kind nodes |
+| `controller` | The entries `podvm via nvkectl` and `podvm control-plane controller` |
+| `encryption` | The entry `podvm with etcd encryption` |
+
+Each leg also runs the three health specs of the NVKE controller.
+[The podvm backend](../../test/e2e/README.md#the-podvm-backend) says what each
+entry checks, and what the entries of the other backends check and this one
+does not run. A leg with two entries ends its specs at the first failure,
+because the second cluster needs the address of the first. No leg runs the
+entry `podvm brownfield OIDC enablement` yet, and that page says why.
+
+The lane starts on a pull request that changes this folder, the script, or
+the requests and the spec files of the backend in the suite, on a nightly
+schedule and by hand, and it is advisory: no merge waits for it.
 
 ## Known obstacles
 
