@@ -487,6 +487,12 @@ for. The provider does not remove the annotation and does not write the
 annotation `nvke.nvidia.com/reboot-complete-timestamp`: the NVKE controller
 removes its request when it sees the new boot ID.
 
+The NVKE controller writes that annotation for a worker only. A reboot label
+on a control plane node is refused: the controller removes the label and asks
+for nothing. So a control plane node of this provider gets no reboot request
+from the NVKE controller, and the answer above is for a worker Machine of the
+provider.
+
 ### Delete
 
 On the delete of a `PodVMMachine`, in each state of the machine, the provider
@@ -660,7 +666,9 @@ provider in the form of this page shows these:
   fails for 20 minutes, which is what the kubelet does then.
 - A reboot of a host node, and the loss of a host node.
 - The answer of the provider to a reboot request. No node that got a reboot
-  request in these runs was a pod of this provider.
+  request in these runs was a pod of this provider: the NVKE controller asks
+  for the reboot of a worker only, and each node of the provider in these
+  runs was a control plane node.
 - The reason `CreateRejected` in a cluster.
 - A Machine that moves to another failure domain, but for one case. The
   first row of the table in [Placement](#placement) ran in a cluster, for one

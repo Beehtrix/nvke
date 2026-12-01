@@ -203,7 +203,7 @@ The management plane then has to accept `infra` requests and reach the provider'
 | `capi.rbac.create` | `true`. It defaults to `false`, and the chart renders no CAPI or pod VM RBAC without it |
 | `capi.rbac.podvm` | `true`. It defaults to `false`. Grants the controller access to `podvmclusters`, `podvmmachines` and `podvmmachinetemplates`, and to their three CRDs by name |
 | `nodeAgent.spireAttestationMethod` | `joinToken`, which needs `spiffe.enabled` `true`. A pod has no TPM. The method applies to every provider's new nodes |
-| `env` | `NODE_REBOOT_SOFT_REBOOT_ENABLED` with the value `"false"`. The in-guest reboot that the controller tries first gives a pod no new boot ID, and with the default the controller waits up to 30 minutes for one before it asks the provider for a new pod |
+| `env` | `NODE_REBOOT_SOFT_REBOOT_ENABLED` with the value `"false"`. The in-guest reboot that the controller tries first gives a pod no new boot ID, and with the default the controller waits up to 30 minutes for one before it asks the provider for a new pod. The controller refuses the reboot label on a control plane node, so the setting matters for a worker Machine of this provider |
 
 With `nvkeOIDCAuth.enabled`, the kubeconfig Secret of a tenant cluster has no client certificate: its user is the SPIRE exec-auth plugin. The provider reads that Secret to set the provider ID on the Node of each of its Machines, so it then needs three things:
 

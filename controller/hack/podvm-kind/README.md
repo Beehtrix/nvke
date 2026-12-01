@@ -414,7 +414,10 @@ controller/hack/ci/deploy-stack.sh nvke-controller:local
 
 The path sets the controller for the provider: it accepts the `infra` object,
 has the RBAC for the three kinds of the provider, gives a node its identity from
-a join token, and asks the provider for a new pod when a node must reboot.
+a join token, and asks the provider for a new pod when a node must reboot. The
+NVKE controller refuses the reboot label on a control plane node, and each
+node of the provider on this page is one. So here that request comes for no
+node of the provider, and the label reboots a worker of the simulator.
 
 ```bash
 helm --kube-context kind-podvm list --all-namespaces
